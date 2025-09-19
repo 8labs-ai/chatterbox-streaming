@@ -1,15 +1,15 @@
-from tqdm import tqdm
-import sys
-import torch
-import shutil
-import perth
-from pathlib import Path
 import argparse
-import os
+import shutil
+from pathlib import Path
+
 import librosa
+import perth
 import soundfile as sf
-from chatterbox.models.s3tokenizer import S3_SR
+import torch
+from tqdm import tqdm
+
 from chatterbox.models.s3gen import S3GEN_SR, S3Gen
+from chatterbox.models.s3tokenizer import S3_SR
 
 AUDIO_EXTENSIONS = ["wav", "mp3", "flac", "opus"]
 
@@ -49,7 +49,7 @@ def main():
         device = torch.device("cpu")
 
     # Determine map_location for loading
-    map_location = torch.device('cpu') if device.type in ['cpu', 'mps'] else None
+    map_location = torch.device("cpu") if device.type in ["cpu", "mps"] else None
 
     ## s3gen
     s3g_fp = "checkpoints/s3gen.pt"
@@ -76,7 +76,7 @@ def main():
         shutil.copy(wav_fpath, output_orig_folder / wav_fpath.name)
 
         audio_16, _ = librosa.load(str(wav_fpath), sr=S3_SR)
-        audio_16 = torch.tensor(audio_16).float().to(device)[None, ]
+        audio_16 = torch.tensor(audio_16).float().to(device)[None,]
         s3_tokens, _ = s3gen.tokenizer(audio_16)
 
         wav = s3gen(s3_tokens.to(device), ref_24, S3GEN_SR)

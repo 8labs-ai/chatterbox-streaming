@@ -1,23 +1,21 @@
 # Copyright (c) 2025 Resemble AI
 # MIT License
 import logging
-from typing import Union, Optional, List
+from typing import Optional
 
-from tqdm import tqdm
 import torch
 import torch.nn.functional as F
-from torch import nn, Tensor
-from transformers import LlamaModel, LlamaConfig
-from transformers.generation.logits_process import TopPLogitsWarper, RepetitionPenaltyLogitsProcessor
+from torch import Tensor, nn
+from tqdm import tqdm
+from transformers import LlamaConfig, LlamaModel
+from transformers.generation.logits_process import RepetitionPenaltyLogitsProcessor, TopPLogitsWarper
 
-from .modules.learned_pos_emb import LearnedPositionEmbeddings
-
-from .modules.cond_enc import T3CondEnc, T3Cond
-from .modules.t3_config import T3Config
-from .llama_configs import LLAMA_CONFIGS
-from .inference.t3_hf_backend import T3HuggingfaceBackend
 from .inference.alignment_stream_analyzer import AlignmentStreamAnalyzer
-
+from .inference.t3_hf_backend import T3HuggingfaceBackend
+from .llama_configs import LLAMA_CONFIGS
+from .modules.cond_enc import T3Cond, T3CondEnc
+from .modules.learned_pos_emb import LearnedPositionEmbeddings
+from .modules.t3_config import T3Config
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +77,9 @@ class T3(nn.Module):
         Token cond data needs to be embedded, so that needs to be here instead of in `T3CondEnc`.
         """
         if t3_cond.cond_prompt_speech_tokens is not None and t3_cond.cond_prompt_speech_emb is None:
-            t3_cond.cond_prompt_speech_emb = self.speech_emb(t3_cond.cond_prompt_speech_tokens) + \
-                self.speech_pos_emb(t3_cond.cond_prompt_speech_tokens)
+            t3_cond.cond_prompt_speech_emb = self.speech_emb(t3_cond.cond_prompt_speech_tokens) + self.speech_pos_emb(
+                t3_cond.cond_prompt_speech_tokens
+            )
         return self.cond_enc(t3_cond)  # (B, len_cond, dim)
 
     def prepare_input_embeds(
@@ -102,13 +101,10 @@ class T3(nn.Module):
         len_cond = cond_emb.size(1)
 
         if cond_emb.size(0) != text_emb.size(0):
-             cond_emb = cond_emb.expand(text_emb.size(0), -1, -1)
+            cond_emb = cond_emb.expand(text_emb.size(0), -1, -1)
 
         # concat
-        embeds = torch.stack([
-            torch.cat((ce, te, se))
-            for ce, te, se in zip(cond_emb, text_emb, speech_emb)
-        ])  # (B, length, dim)
+        embeds = torch.stack([torch.cat((ce, te, se)) for ce, te, se in zip(cond_emb, text_emb, speech_emb)])  # (B, length, dim)
         return embeds, len_cond
 
     def forward(
@@ -153,8 +149,8 @@ class T3(nn.Module):
             text_end = len_cond + ttl[i].item()
             speech_start = len_cond + text_tokens.size(1)
             speech_end = speech_start + stl[i].item()
-            text_latents[i, :ttl[i]] = hidden_states[i, len_cond:text_end]
-            speech_latents[i, :stl[i]] = hidden_states[i, speech_start:speech_end]
+            text_latents[i, : ttl[i]] = hidden_states[i, len_cond:text_end]
+            speech_latents[i, : stl[i]] = hidden_states[i, speech_start:speech_end]
 
         # logit projection
         text_logits = self.text_head(text_latents)
@@ -210,11 +206,9 @@ class T3(nn.Module):
         *,
         t3_cond: T3Cond,
         text_tokens: Tensor,
-        initial_speech_tokens: Optional[Tensor]=None,
-
+        initial_speech_tokens: Optional[Tensor] = None,
         # misc conditioning
-        prepend_prompt_speech_tokens: Optional[Tensor]=None,
-
+        prepend_prompt_speech_tokens: Optional[Tensor] = None,
         # HF generate args
         num_return_sequences=1,
         max_new_tokens=None,
@@ -258,7 +252,7 @@ class T3(nn.Module):
                 self.tfmr,
                 None,
                 text_tokens_slice=(len_cond, len_cond + text_tokens.size(-1)),
-                alignment_layer_idx=9, # TODO: hparam or something?
+                alignment_layer_idx=9,  # TODO: hparam or something?
                 eos_idx=self.hp.stop_speech_token,
             )
             patched_model = T3HuggingfaceBackend(

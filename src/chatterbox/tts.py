@@ -1,22 +1,21 @@
+import time
 from dataclasses import dataclass
 from pathlib import Path
-import time
-from typing import Generator, Tuple, Optional
+from typing import Generator, Optional, Tuple
 
 import librosa
 import numpy as np
-import torch
 import perth
+import torch
 import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
 
-from .models.t3 import T3
-from .models.s3tokenizer import S3_SR, drop_invalid_tokens
 from .models.s3gen import S3GEN_SR, S3Gen
+from .models.s3tokenizer import S3_SR, drop_invalid_tokens
+from .models.t3 import T3
+from .models.t3.modules.cond_enc import T3Cond
 from .models.tokenizers import EnTokenizer
 from .models.voice_encoder import VoiceEncoder
-from .models.t3.modules.cond_enc import T3Cond
-
 
 REPO_ID = "ResembleAI/chatterbox"
 
@@ -361,9 +360,7 @@ class ChatterboxTTS:
         """
         Streaming version of T3 inference that yields speech tokens in chunks
         """
-        from tqdm import tqdm
-        import torch.nn.functional as F
-        from transformers.generation.logits_process import TopPLogitsWarper, RepetitionPenaltyLogitsProcessor
+        from transformers.generation.logits_process import RepetitionPenaltyLogitsProcessor, TopPLogitsWarper
 
         # Validate inputs
         text_tokens = torch.atleast_2d(text_tokens).to(dtype=torch.long, device=self.device)
