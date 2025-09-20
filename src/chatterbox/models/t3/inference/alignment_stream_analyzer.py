@@ -2,9 +2,20 @@
 # Author: John Meade, Jeremy Hsu
 # MIT License
 import logging
-import torch
 from dataclasses import dataclass
 from types import MethodType
+
+import torch
+
+try:
+    from transformers.models.llama.modeling_llama import LlamaFlashAttention2
+except ImportError:
+    LlamaFlashAttention2 = None
+
+try:
+    from transformers.models.llama.modeling_llama import LlamaSdpaAttention
+except ImportError:
+    LlamaSdpaAttention = None
 
 
 logger = logging.getLogger(__name__)
@@ -39,7 +50,7 @@ class AlignmentStreamAnalyzer:
         # self.queue = queue
         self.text_tokens_slice = (i, j) = text_tokens_slice
         self.eos_idx = eos_idx
-        self.alignment = torch.zeros(0, j-i)
+        self.alignment = torch.zeros(0, j - i)
         # self.alignment_bin = torch.zeros(0, j-i)
         self.curr_frame_pos = 0
         self.text_position = 0
@@ -54,6 +65,7 @@ class AlignmentStreamAnalyzer:
         # using it for all layers slows things down too much. We can apply it to just one layer
         # by intercepting the kwargs and adding a forward hook (credit: jrm)
         self.last_aligned_attn = None
+        self._missing_attention_warning_logged = False
         self._add_attention_spy(tfmr, alignment_layer_idx)
 
     def _add_attention_spy(self, tfmr, alignment_layer_idx):
@@ -71,19 +83,46 @@ class AlignmentStreamAnalyzer:
             - When `output_attentions=True`, `LlamaSdpaAttention.forward` calls `LlamaAttention.forward`.
             - `attn_output` has shape [B, H, T0, T0] for the 0th entry, and [B, H, 1, T0+i] for the rest i-th.
             """
-            step_attention = output[1].cpu() # (B, 16, N, N)
-            self.last_aligned_attn = step_attention[0].mean(0) # (N, N)
+            attn_weights = output[1] if isinstance(output, tuple) and len(output) > 1 else None
+            if attn_weights is None:
+                if not self._missing_attention_warning_logged:
+                    logger.warning(
+                        "AlignmentAnalyzer could not capture attention weights from %s; alignment checks are skipped for this step.",
+                        type(module).__name__,
+                    )
+                    self._missing_attention_warning_logged = True
+                self.last_aligned_attn = None
+                return
+            step_attention = attn_weights.cpu()  # (B, 16, N, N)
+            self.last_aligned_attn = step_attention[0].mean(0)  # (N, N)
 
         target_layer = tfmr.layers[alignment_layer_idx].self_attn
-        hook_handle = target_layer.register_forward_hook(attention_forward_hook)
+        target_layer.register_forward_hook(attention_forward_hook)
 
-        # Backup original forward
+        optimized_attn_types = tuple(cls for cls in (LlamaFlashAttention2, LlamaSdpaAttention) if cls is not None)
+        force_manual_forward = False
         original_forward = target_layer.forward
-        def patched_forward(self, *args, **kwargs):
-            kwargs['output_attentions'] = True
-            return original_forward(*args, **kwargs)
 
-        # TODO: how to unpatch it?
+        def patched_forward(self, *args, **kwargs):
+            nonlocal force_manual_forward
+
+            call_kwargs = dict(kwargs)
+            call_kwargs["output_attentions"] = True
+
+            if force_manual_forward and optimized_attn_types and isinstance(self, optimized_attn_types):
+                return super(type(self), self).forward(*args, **call_kwargs)
+
+            output = original_forward(*args, **call_kwargs)
+
+            attn_weights = output[1] if isinstance(output, tuple) and len(output) > 1 else None
+            if attn_weights is None and optimized_attn_types and isinstance(self, optimized_attn_types):
+                force_manual_forward = True
+                fallback_kwargs = dict(kwargs)
+                fallback_kwargs["output_attentions"] = True
+                return super(type(self), self).forward(*args, **fallback_kwargs)
+
+            return output
+
         target_layer.forward = MethodType(patched_forward, target_layer)
 
     def step(self, logits):
@@ -91,18 +130,19 @@ class AlignmentStreamAnalyzer:
         Emits an AlignmentAnalysisResult into the output queue, and potentially modifies the logits to force an EOS.
         """
         # extract approximate alignment matrix chunk (1 frame at a time after the first chunk)
-        aligned_attn = self.last_aligned_attn # (N, N)
+        aligned_attn = self.last_aligned_attn  # (N, N)
+        if aligned_attn is None:
+            return logits
         i, j = self.text_tokens_slice
         if self.curr_frame_pos == 0:
             # first chunk has conditioning info, text tokens, and BOS token
-            A_chunk = aligned_attn[j:, i:j].clone().cpu() # (T, S)
+            A_chunk = aligned_attn[j:, i:j].clone().cpu()  # (T, S)
         else:
             # subsequent chunks have 1 frame due to KV-caching
-            A_chunk = aligned_attn[:, i:j].clone().cpu() # (1, S)
+            A_chunk = aligned_attn[:, i:j].clone().cpu()  # (1, S)
 
         # TODO: monotonic masking; could have issue b/c spaces are often skipped.
-        A_chunk[:, self.curr_frame_pos + 1:] = 0
-
+        A_chunk[:, self.curr_frame_pos + 1 :] = 0
 
         self.alignment = torch.cat((self.alignment, A_chunk), dim=0)
 
@@ -111,7 +151,7 @@ class AlignmentStreamAnalyzer:
 
         # update position
         cur_text_posn = A_chunk[-1].argmax()
-        discontinuity = not(-4 < cur_text_posn - self.text_position < 7) # NOTE: very lenient!
+        discontinuity = not (-4 < cur_text_posn - self.text_position < 7)  # NOTE: very lenient!
         if not discontinuity:
             self.text_position = cur_text_posn
 
@@ -133,10 +173,10 @@ class AlignmentStreamAnalyzer:
         last_text_token_duration = A[15:, -3:].sum()
 
         # Activations for the final token that last too long are likely hallucinations.
-        long_tail = self.complete and (A[self.completed_at:, -3:].sum(dim=0).max() >= 10) # 400ms
+        long_tail = self.complete and (A[self.completed_at :, -3:].sum(dim=0).max() >= 10)  # 400ms
 
         # If there are activations in previous tokens after generation has completed, assume this is a repetition error.
-        repetition = self.complete and (A[self.completed_at:, :-5].max(dim=1).values.sum() > 5)
+        repetition = self.complete and (A[self.completed_at :, :-5].max(dim=1).values.sum() > 5)
 
         # If a bad ending is detected, force emit EOS by modifying logits
         # NOTE: this means logits may be inconsistent with latents!
@@ -147,8 +187,8 @@ class AlignmentStreamAnalyzer:
             logits[..., self.eos_idx] = 2**15
 
         # Suppress EoS to prevent early termination
-        if cur_text_posn < S - 3: # FIXME: arbitrary
-            logits[..., self.eos_idx] = -2**15
+        if cur_text_posn < S - 3:  # FIXME: arbitrary
+            logits[..., self.eos_idx] = -(2**15)
 
         self.curr_frame_pos += 1
         return logits
